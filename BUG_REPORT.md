@@ -81,25 +81,13 @@ await execAsync(`sudo systemctl start ${serviceName}`);
 
 ---
 
-## 6) Path traversal in CSV directory deletion - OPEN
+## 6) Path traversal in CSV directory deletion - FIXED
 
 **Severity:** Medium
-**Location:** `src/dashboard/createDashboardApp.ts:355`
-**Impact:** `bot.csvDir` from loaded JSON is concatenated with `config.csvDir`. If `bot.csvDir` contains `../../../`, attackers could delete arbitrary directories outside the intended scope.
+**Location:** `src/dashboard/createDashboardApp.ts` (`DELETE /api/bots/:botId`)
+**Impact:** `bot.csvDir` from `bots.json` was joined to `config.csvDir` and deleted recursively, so a hand-edited `../` path could delete a directory outside the intended scope.
 
-**Risky Code:**
-
-```typescript
-await fs.rm(path.join(config.csvDir, bot.csvDir), { force: true, recursive: true });
-```
-
-**Suggested Fix:**
-
-```typescript
-if (bot.csvDir.includes('..') || path.isAbsolute(bot.csvDir)) {
-  throw new Error('Invalid csvDir path');
-}
-```
+**Fix Applied (2026-12-13):** the route no longer deletes any files. See #15.
 
 ---
 
@@ -258,6 +246,21 @@ if (!config.jwtSecret || config.jwtSecret.length < 32) {
   throw new Error('JWT_SECRET must be at least 32 characters');
 }
 ```
+
+---
+
+## 15) Removing a bot erased its position records - FIXED
+
+**Severity:** High
+**Location:** `src/dashboard/createDashboardApp.ts` (`DELETE /api/bots/:botId`), `src/dashboard/services/botRecords.ts`
+**Impact:** An authenticated request deleted the bot's state file, log and trade CSVs, even with positions open. The state file is the record of what the bot owns. The bot was also unregistered before its service was stopped and a failed stop was ignored, so it could keep trading unlisted.
+
+**Fix Applied (2026-12-13):**
+- All files are kept, and the response lists them in `retainedFiles`.
+- The request is refused with 409 while any leg is open, or when the state file cannot be read.
+- The bot is unregistered only after its service has been stopped and disabled. Otherwise it returns 500 and stays registered.
+
+A new bot created with the same ID will pick up the retained state and trade history.
 
 ---
 

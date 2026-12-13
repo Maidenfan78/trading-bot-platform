@@ -12,7 +12,7 @@ import path from 'path';
 import type { Server as HttpServer } from 'http';
 import { createServer } from 'http';
 import { Server as SocketIOServer } from 'socket.io';
-import { readFileSync, existsSync, writeFileSync, promises as fs, mkdirSync } from 'fs';
+import { readFileSync, existsSync, writeFileSync, mkdirSync } from 'fs';
 
 import type {
   DashboardConfig,
@@ -32,6 +32,7 @@ import {
   JournalDbService,
   getCurrentPrices,
   normalizeAssetName,
+  countOpenLegs,
 } from './services';
 
 import type {
@@ -327,34 +328,53 @@ export function createDashboardApp(config: DashboardConfig): DashboardApp {
     res.json({ success: true, bot: newBot });
   }));
 
+  // Removing a bot stops and unregisters it. Its state, log and trade files are kept:
+  // they are the record of what was bought and at what cost.
   botsRouter.delete('/:botId', verifyToken, asyncHandler(async (req: Request, res: Response) => {
     const botId = req.params.botId as string;
-    const bots = loadBots();
-    const botIndex = bots.findIndex((bot) => bot.id === botId);
-    if (botIndex === -1) {
+    const bot = loadBots().find((item) => item.id === botId);
+    if (!bot) {
       return res.status(404).json({ success: false, error: 'Bot not found' });
     }
 
-    const bot = bots[botIndex];
-    bots.splice(botIndex, 1);
-    saveBots(bots);
+    let openLegs: number;
+    try {
+      openLegs = countOpenLegs(bot.stateFile);
+    } catch (error) {
+      console.error(`Refusing to remove ${botId}: state file unreadable:`, error);
+      return res.status(409).json({
+        success: false,
+        error: 'Bot state could not be read, so open positions cannot be ruled out. Nothing was changed.',
+      });
+    }
+    if (openLegs > 0) {
+      return res.status(409).json({
+        success: false,
+        error: `Bot has ${openLegs} open position leg(s). Resolve them before removing it. Nothing was changed.`,
+      });
+    }
 
-    // Stop watching the bot
-    stateWatcher.unwatchBot(botId);
-
+    // Stay registered unless the service really stopped, or the bot would trade on unseen.
     try {
       await systemctl.stop(bot.serviceName);
       await systemctl.disable(bot.serviceName);
     } catch (error) {
       console.error('Failed to stop bot service:', error);
+      return res.status(500).json({
+        success: false,
+        error: 'Bot service could not be stopped and disabled. The bot is still registered.',
+      });
     }
 
-    // Clean up files
-    await fs.rm(bot.stateFile, { force: true }).catch(() => {});
-    await fs.rm(bot.logFile, { force: true }).catch(() => {});
-    await fs.rm(path.join(config.csvDir, bot.csvDir), { force: true, recursive: true }).catch(() => {});
+    // Reload: bots.json may have changed while the service was stopping.
+    saveBots(loadBots().filter((item) => item.id !== botId));
+    stateWatcher.unwatchBot(botId);
 
-    res.json({ success: true, botId });
+    res.json({
+      success: true,
+      botId,
+      retainedFiles: [bot.stateFile, bot.logFile, path.join(config.csvDir, bot.csvDir)],
+    });
   }));
 
   app.use('/api/bots', botsRouter);

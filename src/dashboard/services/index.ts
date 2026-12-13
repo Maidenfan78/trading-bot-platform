@@ -7,6 +7,7 @@ export { SystemctlService } from './systemctl';
 export { CSVReader } from './csvReader';
 export { LogTailer } from './logTailer';
 export { JournalDbService } from './journalDb';
+export { countOpenLegs } from './botRecords';
 export {
   PriceProvider,
   HyperliquidPriceProvider,

@@ -81,6 +81,7 @@ export class LiveBroker implements Broker {
       minBtcBalance: this.config.minBtcBalance,
       minAssetBalance: this.config.minAssetBalance,
       minUsdcReserve: this.config.minUsdcReserve,
+      minNativeSolReserve: this.config.minNativeSolReserve,
     };
   }
 

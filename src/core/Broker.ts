@@ -166,4 +166,6 @@ export interface LiveBrokerConfig {
   /** Optional per-asset sell floor by symbol; see `BalanceConfig.minAssetBalance`. */
   minAssetBalance?: Record<string, number>;
   minUsdcReserve: number;
+  /** Native SOL kept for network fees; see `BalanceConfig.minNativeSolReserve` (BUG-045). */
+  minNativeSolReserve?: number;
 }

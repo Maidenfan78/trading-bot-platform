@@ -1,18 +1,22 @@
-import type { Keypair, VersionedTransaction } from '@solana/web3.js';
-import { Connection, PublicKey } from '@solana/web3.js';
+import type { Keypair, PublicKey, VersionedTransaction } from '@solana/web3.js';
+import { Connection } from '@solana/web3.js';
 import bs58 from 'bs58';
 import type { Signal, PositionLeg, Candle, CloseLegResult, CloseLegOptions, Logger } from '../types';
-import type { Broker, LiveBrokerConfig, TradeAsset } from '../core/Broker';
+import type { Broker, LiveBrokerConfig, OpenPositionOptions, SubmissionHook, TradeAsset } from '../core/Broker';
 import { JupiterClient } from '../solana/jupiter';
 import { loadWallet, sendAndConfirmVersionedTransaction } from '../solana/wallet';
 import type { BalanceConfig } from '../solana/balances';
-import { canTrade, canTradeAsset, canClosePosition, getTokenBalance } from '../solana/balances';
-import { reconcileFilledQuantity } from './fillReconciliation';
+import { canTrade, canTradeAsset, canClosePosition } from '../solana/balances';
+import { confirmedBuyFill } from './transactionFill';
+import type { ConfirmedBuyFill } from './transactionFill';
 import { confirmedSaleProceeds } from './saleProceeds';
 import { executeCloseIntent } from './closeIntent';
 import { UnresolvedExecutionError, isUnresolvedExecutionError } from './unresolvedExecution';
 import type { UnresolvedExecutionEvidence } from './unresolvedExecution';
 import { createTwoLegPosition, updatePositions, closeRunnersOnTrimSignal } from '../strategy/position';
+
+const FILL_READ_ATTEMPTS = 4;
+const FILL_READ_DELAY_MS = process.env.NODE_ENV === 'test' ? 1 : 1000;
 
 /** Solana's transaction id is its first signature, so it is known once signed even if no send reply arrived. */
 function signedSignature(transaction: VersionedTransaction): string | undefined {
@@ -80,6 +84,36 @@ export class LiveBroker implements Broker {
     };
   }
 
+  /** Sign first, let the caller persist the signature, and only then allow a send. */
+  private async announceSubmission(
+    transaction: VersionedTransaction,
+    onSubmit: SubmissionHook | undefined,
+    mint: string,
+    decimals: number
+  ): Promise<void> {
+    if (!onSubmit) return;
+    transaction.sign([this.wallet]);
+    const signature = signedSignature(transaction);
+    if (!signature) throw new Error('Transaction has no signature to record; not sending it');
+    await onSubmit({ signature, recentBlockhash: transaction.message.recentBlockhash, mint, decimals });
+  }
+
+  /** A confirmed transaction can take a moment to become readable, so ask a few times. */
+  private async readBuyFill(signature: string, mint: string, decimals: number): Promise<ConfirmedBuyFill | null> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const fill = await confirmedBuyFill(
+          this.connection, signature, this.wallet.publicKey, this.config.usdcMint, mint, decimals
+        );
+        if (fill) return fill;
+      } catch (error: any) {
+        this.logger?.warn('Could not read the buy fill', { signature, error: error.message });
+      }
+      if (attempt >= FILL_READ_ATTEMPTS) return null;
+      await new Promise((resolve) => setTimeout(resolve, FILL_READ_DELAY_MS * attempt));
+    }
+  }
+
   /**
    * Open a two-leg position with real BTC purchase.
    *
@@ -91,7 +125,8 @@ export class LiveBroker implements Broker {
   async openPosition(
     signal: Signal,
     candle: Candle,
-    asset?: TradeAsset
+    asset?: TradeAsset,
+    options: OpenPositionOptions = {}
   ): Promise<PositionLeg[] | null> {
     if (signal.type !== 'LONG') {
       this.logger?.warn('Cannot open position on non-LONG signal');
@@ -201,27 +236,7 @@ export class LiveBroker implements Broker {
       this.logger?.info('✓ Swap transaction built');
 
       // 5. Execute swap.
-      //
-      // Read the destination balance FIRST. The fill has to be measured, not
-      // taken from the quote (BUG-031), and it has to be measured with the same
-      // instrument that will later check it at sell time - canClosePosition
-      // also uses getTokenBalance - so the recorded quantity and that check
-      // agree by construction instead of by luck.
-      let balanceBefore: number | null = null;
-      try {
-        balanceBefore = await getTokenBalance(
-          this.connection,
-          this.wallet.publicKey,
-          new PublicKey(filledMint),
-          this.logger
-        );
-      } catch (error: any) {
-        this.logger?.warn(
-          'Could not read the pre-swap balance; the fill will have to fall back to the quote.',
-          { mint: filledMint, error: error.message }
-        );
-      }
-
+      await this.announceSubmission(transaction, options.onSubmit, filledMint, filledDecimals);
       this.logger?.info('📤 Sending transaction to Solana...');
 
       pending = {
@@ -273,64 +288,35 @@ export class LiveBroker implements Broker {
         explorer: `https://solscan.io/tx/${result.signature}`,
       });
 
-      // 6. Work out what actually filled. Scale by the mint's real decimals
-      //    rather than a hardcoded 1e8 - SOL is 9 and JUP is 6, and avgPrice feeds
-      //    the TP target, so getting this wrong corrupts the position (BUG-026).
+      // 6. Read what actually filled from the transaction itself (BUG-031/045):
+      //    real decimals, native or wrapped SOL, and no interference from other
+      //    wallet activity. If it cannot be read, record nothing rather than an
+      //    estimate; the landed buy is quarantined and adopted once it can be.
       const quotedQty = Number(quote.outAmount) / Math.pow(10, filledDecimals);
-
-      let measuredDelta: number | null = null;
-      if (balanceBefore !== null) {
-        try {
-          const balanceAfter = await getTokenBalance(
-            this.connection,
-            this.wallet.publicKey,
-            new PublicKey(filledMint),
-            this.logger
-          );
-          measuredDelta = balanceAfter - balanceBefore;
-        } catch (error: any) {
-          this.logger?.warn('Could not read the post-swap balance.', {
-            mint: filledMint,
-            error: error.message,
-          });
-        }
-      }
-
-      const fill = reconcileFilledQuantity(quotedQty, measuredDelta);
-      if (fill.warning) {
-        // Loud on purpose: the leg is about to carry an estimated quantity, so
-        // holdings and cost basis are approximate until reconciled.
-        this.logger?.error(`Fill quantity is an ESTIMATE: ${fill.warning}`, {
-          signature: result.signature,
-          mint: filledMint,
-          quotedQty,
-          measuredDelta,
-        });
-      }
-
-      const qtyBought = fill.quantity;
-      if (!(qtyBought > 0)) {
+      const fill = await this.readBuyFill(result.signature, filledMint, filledDecimals);
+      if (!fill) {
         this.logger?.error(
-          'RECONCILE REQUIRED - swap confirmed but no usable fill quantity could be ' +
-            'determined, so no position can be recorded against coins the wallet now holds.',
-          { signature: result.signature, mint: filledMint, quotedQty, measuredDelta }
+          'RECONCILE REQUIRED - swap confirmed but its fill could not be read, so no ' +
+            'position is recorded yet against coins the wallet now holds.',
+          { signature: result.signature, mint: filledMint, quotedQty }
         );
         throw new UnresolvedExecutionError('Buy landed but its fill quantity is unknown', pending);
       }
 
-      const avgPrice = totalUsdc / qtyBought;
+      const qtyBought = fill.quantity;
+      const avgPrice = fill.usdcSpent / qtyBought;
 
       this.logger?.info('Fill measured', {
-        source: fill.source,
         qtyBought,
         quotedQty,
+        usdcSpent: fill.usdcSpent,
         slippagePct: (((quotedQty - qtyBought) / quotedQty) * 100).toFixed(3),
       });
 
       // 7. Create position legs
       const createdLegs = createTwoLegPosition(
         { ...signal, price: avgPrice },
-        this.config.tradeLegUsdc,
+        fill.usdcSpent / 2,
         this.config.atrTpMultiplier,
         this.config.atrTrailMultiplier,
         this.logger
@@ -474,6 +460,7 @@ export class LiveBroker implements Broker {
       this.logger?.info('✓ Swap transaction built');
 
       // 6. Execute swap
+      await this.announceSubmission(transaction, options.onSubmit, mint, decimals);
       this.logger?.info('📤 Sending transaction to Solana...');
 
       submissionStarted = true;
@@ -537,6 +524,7 @@ export class LiveBroker implements Broker {
         outputAmount: proceeds.usdc,
         executionPrice: avgExitPrice,
         executedAt: proceeds.executedAt,
+        ...(proceeds.networkFeeLamports !== undefined ? { networkFeeLamports: proceeds.networkFeeLamports } : {}),
       };
     } catch (error: any) {
       this.logger?.error('Failed to close position:', error.message);

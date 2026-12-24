@@ -14,6 +14,25 @@ export interface TradeAsset {
   decimals: number;
 }
 
+/** Identity of a signed transaction, known before it is sent. */
+export interface SubmissionEvidence {
+  signature: string;
+  recentBlockhash?: string;
+  mint: string;
+  decimals: number;
+}
+
+/**
+ * Called after signing and before the first send, so the caller can store the
+ * signature durably (BUG-046). If it throws, nothing has been sent and the order
+ * is abandoned as a definite failure.
+ */
+export type SubmissionHook = (evidence: SubmissionEvidence) => void | Promise<void>;
+
+export interface OpenPositionOptions {
+  onSubmit?: SubmissionHook;
+}
+
 /**
  * Broker Interface
  *
@@ -31,7 +50,8 @@ export interface Broker {
   openPosition(
     signal: Signal,
     candle: Candle,
-    asset?: TradeAsset
+    asset?: TradeAsset,
+    options?: OpenPositionOptions
   ): Promise<PositionLeg[] | null>;
 
   /**

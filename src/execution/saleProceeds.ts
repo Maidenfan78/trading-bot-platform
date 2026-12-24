@@ -6,7 +6,7 @@ export async function confirmedSaleProceeds(
   signature: string,
   wallet: PublicKey,
   usdcMint: string
-): Promise<{ usdc: number; executedAt: number } | null> {
+): Promise<{ usdc: number; executedAt: number; networkFeeLamports?: number } | null> {
   const tx = await connection.getTransaction(signature, {
     commitment: 'confirmed',
     maxSupportedTransactionVersion: 0,
@@ -35,5 +35,9 @@ export async function confirmedSaleProceeds(
   const received = after - before;
   if (received <= 0n || received > BigInt(Number.MAX_SAFE_INTEGER)) return null;
   const executedAt = tx.blockTime === null || tx.blockTime === undefined ? Date.now() : tx.blockTime * 1000;
-  return { usdc: Number(received) / 1_000_000, executedAt };
+  return {
+    usdc: Number(received) / 1_000_000,
+    executedAt,
+    ...(Number.isSafeInteger(tx.meta.fee) ? { networkFeeLamports: tx.meta.fee } : {}),
+  };
 }

@@ -155,6 +155,7 @@ export {
 
   // Balance Management
   getTokenBalance,
+  WSOL_MINT,
   getAllBalances,
   canTrade,
   canClosePosition,
@@ -173,17 +174,20 @@ export {
   CircuitBreaker,
   UnresolvedExecutionError,
   isUnresolvedExecutionError,
+  confirmedBuyFill,
+  confirmedSaleProceeds,
 } from './execution';
 
 export type {
   CircuitBreakerConfig,
   CircuitBreakerState,
   UnresolvedExecutionEvidence,
+  ConfirmedBuyFill,
 } from './execution';
 
 // The asset a trade executes against - mint + real decimals. Passing this to
 // openPosition is what stops a multi-asset bot filling every signal with BTC.
-export type { TradeAsset } from './core/Broker';
+export type { TradeAsset, SubmissionEvidence, SubmissionHook, OpenPositionOptions } from './core/Broker';
 
 // ============================================================================
 // Data Fetching

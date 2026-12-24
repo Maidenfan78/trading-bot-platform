@@ -266,6 +266,8 @@ export interface SwapResult {
 export interface CloseLegOptions {
   /** Consumer policy: do not execute below this USDC output (before native transaction fees). */
   minOutputUsdc?: number;
+  /** Called after signing and before the first send; a throw abandons the sale unsent. */
+  onSubmit?: (evidence: { signature: string; recentBlockhash?: string; mint: string; decimals: number }) => void | Promise<void>;
 }
 
 export type CloseLegResult =
@@ -276,6 +278,8 @@ export type CloseLegResult =
       outputAmount: number;
       executionPrice: number;
       executedAt: number;
+      /** Native network fee, paid in SOL on top of the USDC result. */
+      networkFeeLamports?: number;
     }
   | { success: false; error: string; signature?: string; unresolved?: boolean };
 

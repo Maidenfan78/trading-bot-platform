@@ -1,9 +1,23 @@
 /* eslint-disable no-console */
-import { exec } from 'child_process';
-import { promisify } from 'util';
+import { execFile } from 'child_process';
 import type { ServiceStatus } from '../types';
 
-const execAsync = promisify(exec);
+/** systemd unit names; a leading dash is refused because systemctl would read it as an option. */
+const SERVICE_NAME = /^[A-Za-z0-9_][A-Za-z0-9_@.:-]*$/;
+
+/** Runs without a shell, so nothing in an argument can become a command. */
+function run(file: string, args: string[]): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(file, args, (error, stdout) => (error ? reject(error) : resolve(String(stdout))));
+  });
+}
+
+function checked(serviceName: string): string {
+  if (typeof serviceName !== 'string' || !SERVICE_NAME.test(serviceName)) {
+    throw new Error(`Invalid service name: ${JSON.stringify(serviceName)}`);
+  }
+  return serviceName;
+}
 
 /**
  * Systemctl Service
@@ -16,9 +30,8 @@ export class SystemctlService {
    */
   async getStatus(serviceName: string): Promise<ServiceStatus> {
     try {
-      const { stdout } = await execAsync(
-        `systemctl show ${serviceName} --property=ActiveState,MainPID,ActiveEnterTimestamp --no-pager`
-      );
+      const stdout = await run('systemctl', ['show', checked(serviceName),
+        '--property=ActiveState,MainPID,ActiveEnterTimestamp', '--no-pager']);
 
       const props = this.parseSystemctlOutput(stdout);
       const running = props.ActiveState === 'active';
@@ -47,7 +60,7 @@ export class SystemctlService {
    */
   async start(serviceName: string): Promise<void> {
     console.log(`Starting service: ${serviceName}`);
-    await execAsync(`sudo systemctl start ${serviceName}`);
+    await run('sudo', ['systemctl', 'start', checked(serviceName)]);
     console.log(`Service started: ${serviceName}`);
   }
 
@@ -56,7 +69,7 @@ export class SystemctlService {
    */
   async stop(serviceName: string): Promise<void> {
     console.log(`Stopping service: ${serviceName}`);
-    await execAsync(`sudo systemctl stop ${serviceName}`);
+    await run('sudo', ['systemctl', 'stop', checked(serviceName)]);
     console.log(`Service stopped: ${serviceName}`);
   }
 
@@ -65,7 +78,7 @@ export class SystemctlService {
    */
   async restart(serviceName: string): Promise<void> {
     console.log(`Restarting service: ${serviceName}`);
-    await execAsync(`sudo systemctl restart ${serviceName}`);
+    await run('sudo', ['systemctl', 'restart', checked(serviceName)]);
     console.log(`Service restarted: ${serviceName}`);
   }
 
@@ -74,7 +87,7 @@ export class SystemctlService {
    */
   async enable(serviceName: string): Promise<void> {
     console.log(`Enabling service: ${serviceName}`);
-    await execAsync(`sudo systemctl enable ${serviceName}`);
+    await run('sudo', ['systemctl', 'enable', checked(serviceName)]);
     console.log(`Service enabled: ${serviceName}`);
   }
 
@@ -83,7 +96,7 @@ export class SystemctlService {
    */
   async disable(serviceName: string): Promise<void> {
     console.log(`Disabling service: ${serviceName}`);
-    await execAsync(`sudo systemctl disable ${serviceName}`);
+    await run('sudo', ['systemctl', 'disable', checked(serviceName)]);
     console.log(`Service disabled: ${serviceName}`);
   }
 
@@ -132,7 +145,7 @@ export class SystemctlService {
    */
   async serviceExists(serviceName: string): Promise<boolean> {
     try {
-      await execAsync(`systemctl cat ${serviceName}`);
+      await run('systemctl', ['cat', checked(serviceName)]);
       return true;
     } catch {
       return false;

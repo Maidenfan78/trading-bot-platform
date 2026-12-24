@@ -32,3 +32,4 @@ export {
 } from './balances';
 
 export { WSOL_MINT } from './mints';
+export { toRawAmount } from './amounts';

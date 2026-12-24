@@ -210,7 +210,7 @@ export class LiveBroker implements Broker {
         outputQty: Number(quote.outAmount) / Math.pow(10, filledDecimals),
         mint: filledMint,
         decimals: filledDecimals,
-        priceImpact: quote.priceImpactPct + '%',
+        priceImpact: quote.priceImpactPct * 100 + '%',
       });
 
       // 3. Validate quote before execution
@@ -443,7 +443,7 @@ export class LiveBroker implements Broker {
       this.logger?.info('✓ Quote received', {
         inputBtc: leg.quantity.toFixed(8),
         outputUsdc: usdcReceived.toFixed(2),
-        priceImpact: quote.priceImpactPct + '%',
+        priceImpact: quote.priceImpactPct * 100 + '%',
       });
 
       // 4. Validate quote

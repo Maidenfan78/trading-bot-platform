@@ -249,6 +249,7 @@ export interface QuoteResponse {
   outputMint: string;
   inAmount: string;
   outAmount: string;
+  /** A fraction, as Jupiter reports it: 0.01 is 1%. */
   priceImpactPct: number;
   route: unknown;
 }

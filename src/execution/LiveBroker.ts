@@ -420,15 +420,24 @@ export class LiveBroker implements Broker {
             BigInt(quote.outAmount) < BigInt(minimumRaw)) {
           return { success: false, error: 'Sale quote is below the required minimum proceeds' };
         }
-        // Jupiter encodes this threshold into the transaction, so adverse movement
-        // must fail the swap instead of selling below the consumer's target.
-        const route = quote.route as { otherAmountThreshold?: string; swapMode?: string };
-        if (!route || route.swapMode !== 'ExactIn' || !/^\d+$/.test(route.otherAmountThreshold ?? '')) {
+        // The built swap enforces `outAmount` less `slippageBps`. Jupiter's /swap ignores
+        // `otherAmountThreshold`, so raising that alone never protected the sale
+        // (BUG-057). Tighten the slippage until the worst accepted fill meets the minimum.
+        // https://developers.jup.ag/docs/api-reference/swap/v1/quote
+        const route = quote.route as { otherAmountThreshold?: string; swapMode?: string; slippageBps?: number };
+        if (!route || route.swapMode !== 'ExactIn' || !/^\d+$/.test(route.otherAmountThreshold ?? '') ||
+            !Number.isInteger(route.slippageBps) || route.slippageBps! < 0) {
           return { success: false, error: 'Cannot enforce minimum proceeds on this sale quote' };
         }
-        if (BigInt(route.otherAmountThreshold!) < BigInt(minimumRaw)) {
-          quote.route = { ...route, otherAmountThreshold: String(minimumRaw) };
-        }
+        const out = BigInt(quote.outAmount);
+        const allowedBps = Number(((out - BigInt(minimumRaw)) * 10_000n) / out);
+        const slippageBps = Math.min(route.slippageBps!, allowedBps);
+        const threshold = BigInt(route.otherAmountThreshold!);
+        quote.route = {
+          ...route,
+          slippageBps,
+          otherAmountThreshold: String(threshold < BigInt(minimumRaw) ? minimumRaw : threshold),
+        };
       }
 
       this.logger?.info('✓ Quote received', {

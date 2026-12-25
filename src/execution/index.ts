@@ -16,3 +16,5 @@ export {
   type CircuitBreakerConfig,
   type CircuitBreakerState,
 } from './CircuitBreaker';
+export { confirmedBuyFill, type ConfirmedBuyFill } from './transactionFill';
+export { confirmedSaleProceeds } from './saleProceeds';

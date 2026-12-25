@@ -1,11 +1,18 @@
 import fs from 'fs';
+import { randomUUID } from 'crypto';
 import type { Logger } from '../types';
+import { withLock } from '../utils/fileLock';
+
+const LOCK_TIMEOUT_MS = 5000;
 
 /**
  * Generic State Manager
  *
  * Handles loading, saving, and updating state files for bots.
  * Provides atomic writes and error recovery.
+ *
+ * Several instances may share one file: each save merges in the fields other instances changed
+ * and this one did not. When both changed the same field, the later save wins.
  *
  * @template T - State type (must extend object)
  */
@@ -14,6 +21,8 @@ export class StateManager<T extends object> {
   private state: T;
   private logger?: Logger;
   private defaultState: T;
+  /** Fields as last read or written, to tell this instance's changes from another's. */
+  private synced: Record<string, string | undefined>;
 
   /**
    * Create a new StateManager instance
@@ -27,6 +36,28 @@ export class StateManager<T extends object> {
     this.defaultState = defaultState;
     this.logger = logger;
     this.state = { ...defaultState };
+    this.synced = this.fingerprint();
+  }
+
+  private fingerprint(): Record<string, string | undefined> {
+    return Object.fromEntries(Object.entries(this.state).map(([key, value]) => [key, JSON.stringify(value)]));
+  }
+
+  /** Take other instances' saved fields, except where this instance has unsaved changes. */
+  private mergeFromDisk(): void {
+    if (!fs.existsSync(this.filePath)) return;
+    let disk: Record<string, unknown>;
+    try {
+      disk = JSON.parse(fs.readFileSync(this.filePath, 'utf-8'));
+    } catch (error: any) {
+      this.logger?.error(`Replacing unreadable state file: ${error.message}`);
+      return;
+    }
+    const merged = { ...this.state } as Record<string, unknown>;
+    for (const [key, value] of Object.entries(disk ?? {})) {
+      if (JSON.stringify(merged[key]) === this.synced[key]) merged[key] = value;
+    }
+    this.state = merged as T;
   }
 
   /**
@@ -47,6 +78,7 @@ export class StateManager<T extends object> {
 
       // Merge with defaults to handle missing fields in saved state
       this.state = { ...this.defaultState, ...parsed };
+      this.synced = this.fingerprint();
 
       this.logger?.info(`State loaded from: ${this.filePath}`);
       return this.state;
@@ -59,18 +91,27 @@ export class StateManager<T extends object> {
 
   /**
    * Save current state to file
-   * Uses atomic write (write to temp, then rename)
+   * Uses atomic write (write to temp, then rename) under a lock shared with other instances
    */
   async save(): Promise<void> {
+    this.write(true);
+  }
+
+  private write(merge: boolean): void {
     try {
-      const tempPath = `${this.filePath}.tmp`;
-      const content = JSON.stringify(this.state, null, 2);
-
-      // Write to temp file first
-      fs.writeFileSync(tempPath, content, 'utf-8');
-
-      // Rename to actual file (atomic on most systems)
-      fs.renameSync(tempPath, this.filePath);
+      const written = withLock(`${this.filePath}.lock`, LOCK_TIMEOUT_MS, () => {
+        if (merge) this.mergeFromDisk();
+        const tempPath = `${this.filePath}.${process.pid}.${randomUUID()}.tmp`;
+        try {
+          fs.writeFileSync(tempPath, JSON.stringify(this.state, null, 2), 'utf-8');
+          fs.renameSync(tempPath, this.filePath);
+        } catch (error) {
+          fs.rmSync(tempPath, { force: true });
+          throw error;
+        }
+        this.synced = this.fingerprint();
+      });
+      if (!written) throw new Error('another process is holding the state lock');
 
       this.logger?.debug?.(`State saved to: ${this.filePath}`);
     } catch (error: any) {
@@ -101,7 +142,7 @@ export class StateManager<T extends object> {
    */
   async setState(newState: T): Promise<void> {
     this.state = { ...newState };
-    await this.save();
+    this.write(false);
   }
 
   /**
@@ -116,7 +157,7 @@ export class StateManager<T extends object> {
    * Automatically saves after set
    */
   async set<K extends keyof T>(key: K, value: T[K]): Promise<void> {
-    this.state[key] = value;
+    this.state = { ...this.state, [key]: value };
     await this.save();
   }
 
@@ -126,7 +167,7 @@ export class StateManager<T extends object> {
    */
   async reset(): Promise<void> {
     this.state = { ...this.defaultState };
-    await this.save();
+    this.write(false);
     this.logger?.info('State reset to defaults');
   }
 

@@ -75,6 +75,25 @@ const longSignal = {
   price: 100,
 };
 
+/** A confirmed swap that spent 200 USDC and paid `amount` raw units of `mint` to the wallet. */
+function buyTx(mint: string, decimals: number, amount: string) {
+  const owner = mockWallet.publicKey.toBase58();
+  const token = (accountIndex: number, m: string, d: number, a: string) =>
+    ({ accountIndex, mint: m, owner, uiTokenAmount: { amount: a, decimals: d } });
+  const isSol = mint === 'So11111111111111111111111111111111111111112';
+  return {
+    blockTime: 1700000000,
+    transaction: { message: { staticAccountKeys: [mockWallet.publicKey] } },
+    meta: {
+      err: null, fee: 5000,
+      preBalances: [1_000_000_000, 2_039_280, 2_039_280],
+      postBalances: [1_000_000_000 - 5000 + (isSol ? Number(amount) : 0), 2_039_280, 2_039_280],
+      preTokenBalances: [token(1, 'usdc', 6, '1000000000')],
+      postTokenBalances: [token(1, 'usdc', 6, '800000000'), ...(isSol ? [] : [token(2, mint, decimals, amount)])],
+    },
+  };
+}
+
 beforeEach(() => {
   jest.clearAllMocks();
   mockCanTrade.mockResolvedValue({ canTrade: true, usdc: 1000, btc: 0 });
@@ -102,6 +121,7 @@ describe('LiveBroker asset routing (BUG-025)', () => {
       mint: WETH,
       decimals: 8,
     });
+    mockGetTransaction.mockResolvedValue(buyTx(WETH, 8, '81449620'));
 
     const broker = makeBroker();
     await broker.openPosition(longSignal, candle, { symbol: 'wETH', mint: WETH, decimals: 8 });
@@ -117,6 +137,7 @@ describe('LiveBroker asset routing (BUG-025)', () => {
       mint: JUP,
       decimals: 6,
     });
+    mockGetTransaction.mockResolvedValue(buyTx(JUP, 6, '904939490'));
 
     const broker = makeBroker();
     const legs = await broker.openPosition(longSignal, candle, {
@@ -138,6 +159,7 @@ describe('LiveBroker asset routing (BUG-025)', () => {
       quote: { outAmount: '255450', priceImpactPct: 0 },
       btcMint: 'wbtc',
     });
+    mockGetTransaction.mockResolvedValue(buyTx('wbtc', 8, '255450'));
 
     const broker = makeBroker();
     await broker.openPosition(longSignal, candle);
@@ -155,6 +177,7 @@ describe('LiveBroker fill scaling (BUG-026)', () => {
       mint: JUP,
       decimals: 6,
     });
+    mockGetTransaction.mockResolvedValue(buyTx(JUP, 6, '904939490'));
 
     const broker = makeBroker();
     const legs = await broker.openPosition(longSignal, candle, {
@@ -179,6 +202,7 @@ describe('LiveBroker fill scaling (BUG-026)', () => {
       mint: WSOL,
       decimals: 9,
     });
+    mockGetTransaction.mockResolvedValue(buyTx(WSOL, 9, '2061900000'));
 
     const broker = makeBroker();
     const legs = await broker.openPosition(longSignal, candle, {
@@ -259,7 +283,7 @@ describe('LiveBroker explicit close execution contract (BUG-038)', () => {
     entryPrice: 1, quantity: 1, entryTime: 1,
   };
   const quote = () => ({ outAmount: '1400000', priceImpactPct: 0,
-    route: { otherAmountThreshold: '1200000', swapMode: 'ExactIn' } });
+    route: { otherAmountThreshold: '1200000', swapMode: 'ExactIn', slippageBps: 1428 } });
 
   beforeEach(() => mockGetQuoteTokenToUsdc.mockResolvedValue(quote()));
 
@@ -339,7 +363,7 @@ describe('LiveBroker explicit close execution contract (BUG-038)', () => {
     await makeBroker().closeLeg(leg, candle, 'TP', { minOutputUsdc: 1.25 });
     expect(mockBuildSwapTransaction.mock.calls[0][0].route.otherAmountThreshold).toBe('1250000');
     mockGetQuoteTokenToUsdc.mockResolvedValue({ ...quote(), route: {
-      otherAmountThreshold: '1300000', swapMode: 'ExactIn',
+      otherAmountThreshold: '1300000', swapMode: 'ExactIn', slippageBps: 714,
     } });
     await makeBroker().closeLeg(leg, candle, 'TP', { minOutputUsdc: 1.25 });
     expect(mockBuildSwapTransaction.mock.calls[1][0].route.otherAmountThreshold).toBe('1300000');
@@ -353,6 +377,7 @@ describe('LiveBroker balance checks (BUG-028)', () => {
       mint: WETH,
       decimals: 8,
     });
+    mockGetTransaction.mockResolvedValue(buyTx(WETH, 8, '81449620'));
 
     const broker = makeBroker();
     await broker.openPosition(longSignal, candle, { symbol: 'wETH', mint: WETH, decimals: 8 });
@@ -431,7 +456,7 @@ describe('LiveBroker unresolved buy contract (BUG-047)', () => {
   });
 
   it('marks a confirmed swap with no usable fill quantity as landed', async () => {
-    mockGetQuoteUsdcToToken.mockResolvedValue({ quote: { outAmount: '0', priceImpactPct: 0 }, mint: WETH, decimals: 8 });
+    mockGetTransaction.mockResolvedValue(null);
     const error = await openError() as UnresolvedExecutionError;
     expect(error.evidence).toMatchObject({ signature: 'sig', landed: true });
   });
@@ -448,5 +473,93 @@ describe('LiveBroker unresolved buy contract (BUG-047)', () => {
     if (stage === 'exception') mockCanTradeAsset.mockRejectedValue(new Error('RPC down'));
     await expect(makeBroker().openPosition(longSignal, candle, weth)).resolves.toBeNull();
     expect(mockSendAndConfirm).not.toHaveBeenCalled();
+  });
+});
+
+describe('LiveBroker records the actual fill, not the quote (BUG-031/045)', () => {
+  it('uses the transaction quantity when it differs from the quote', async () => {
+    mockGetQuoteUsdcToToken.mockResolvedValue({ quote: { outAmount: '8000000', priceImpactPct: 0 }, mint: WETH, decimals: 8 });
+    mockGetTransaction.mockResolvedValue(buyTx(WETH, 8, '7960000'));
+    const legs = await makeBroker().openPosition(longSignal, candle, { symbol: 'wETH', mint: WETH, decimals: 8 });
+    expect(legs!.reduce((sum, leg) => sum + leg.quantity, 0)).toBeCloseTo(0.0796, 10);
+    expect(legs!.reduce((sum, leg) => sum + leg.quantity * leg.entryPrice, 0)).toBeCloseTo(200, 8);
+  });
+});
+
+describe('LiveBroker submission hook (BUG-046)', () => {
+  const weth = { symbol: 'wETH', mint: WETH, decimals: 8 };
+  const leg: PositionLeg = { id: 'sale', type: 'TRADE', status: 'OPEN', mint: JUP, decimals: 6,
+    entryPrice: 1, quantity: 1, entryTime: 1 };
+  const signature = bs58.encode(Uint8Array.from([7, 8, 9]));
+  let order: string[];
+
+  beforeEach(() => {
+    order = [];
+    mockGetQuoteUsdcToToken.mockResolvedValue({ quote: { outAmount: '8000000', priceImpactPct: 0 }, mint: WETH, decimals: 8 });
+    mockGetQuoteTokenToUsdc.mockResolvedValue({ outAmount: '1400000', priceImpactPct: 0 });
+    mockBuildSwapTransaction.mockImplementation(async () => ({
+      signatures: [new Uint8Array(3)], message: { recentBlockhash: 'bh' },
+      sign() { this.signatures = [Uint8Array.from([7, 8, 9])]; },
+    }));
+    mockSendAndConfirm.mockImplementation(async () => { order.push('send'); return { success: true, signature }; });
+  });
+
+  it('reports the signature before a buy is sent', async () => {
+    mockGetTransaction.mockResolvedValue(buyTx(WETH, 8, '8000000'));
+    const seen: unknown[] = [];
+    await makeBroker().openPosition(longSignal, candle, weth, { onSubmit: e => { order.push('hook'); seen.push(e); } });
+    expect(order).toEqual(['hook', 'send']);
+    expect(seen).toEqual([{ signature, recentBlockhash: 'bh', mint: WETH, decimals: 8 }]);
+  });
+
+  it('reports the signature before a sale is sent', async () => {
+    await makeBroker().closeLeg(leg, candle, 'TP', { onSubmit: () => { order.push('hook'); } });
+    expect(order).toEqual(['hook', 'send']);
+  });
+
+  it('sends nothing, and reports a definite failure, when the signature cannot be stored', async () => {
+    const onSubmit = () => { throw new Error('disk full'); };
+    await expect(makeBroker().openPosition(longSignal, candle, weth, { onSubmit })).resolves.toBeNull();
+    const sale = await makeBroker().closeLeg(leg, candle, 'TP', { onSubmit });
+    expect(sale).toEqual({ success: false, error: 'disk full', signature: undefined, unresolved: undefined });
+    expect(order).toEqual([]);
+  });
+});
+
+describe('LiveBroker enforces minimum proceeds in the swap itself (BUG-048/057)', () => {
+  const leg: PositionLeg = { id: 'sale', type: 'TRADE', status: 'OPEN', mint: JUP, decimals: 6,
+    entryPrice: 1, quantity: 1, entryTime: 1 };
+  const sell = async (out: string, slippageBps: unknown, minOutputUsdc: number) => {
+    mockGetQuoteTokenToUsdc.mockResolvedValue({ outAmount: out, priceImpactPct: 0,
+      route: { otherAmountThreshold: '1', swapMode: 'ExactIn', slippageBps } });
+    const result = await makeBroker().closeLeg(leg, candle, 'TP', { minOutputUsdc });
+    return { result, route: mockBuildSwapTransaction.mock.calls[0]?.[0].route };
+  };
+
+  // [quoted out, configured slippage, minimum]
+  it.each([
+    ['131000000', 50, 130.2], ['130200000', 50, 130.2], ['130200001', 50, 130.2],
+    ['999999937', 300, 971.123457], ['5000003', 1000, 4.9],
+  ])('worst accepted fill of %s at %i bps never falls below %d', async (out, bps, min) => {
+    const { route } = await sell(out, bps, min);
+    expect(route.slippageBps).toBeLessThanOrEqual(bps);
+    expect(route.slippageBps).toBeGreaterThanOrEqual(0);
+    expect(Number(out) * (10_000 - route.slippageBps) / 10_000).toBeGreaterThanOrEqual(min * 1e6 - 1e-6);
+  });
+
+  it('keeps the configured slippage when the quote is comfortably above the minimum', async () => {
+    expect((await sell('200000000', 50, 130)).route.slippageBps).toBe(50);
+  });
+
+  it.each([undefined, -1, 1.5, '50'])('refuses to sell when the slippage field is unusable: %p', async bps => {
+    expect((await sell('200000000', bps, 130)).result).toMatchObject({ success: false,
+      error: 'Cannot enforce minimum proceeds on this sale quote' });
+    expect(mockSendAndConfirm).not.toHaveBeenCalled();
+  });
+
+  it('reports the network fee paid on top of the proceeds', async () => {
+    const tx = await mockGetTransaction();
+    mockGetTransaction.mockResolvedValue({ ...tx, meta: { ...tx.meta, fee: 105000 } });
+    expect((await sell('1400000', 50, 1.2)).result).toMatchObject({ success: true, networkFeeLamports: 105000 });
   });
 });

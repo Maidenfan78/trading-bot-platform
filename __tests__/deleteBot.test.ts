@@ -6,7 +6,7 @@ import jwt from 'jsonwebtoken';
 import { createDashboardApp, type DashboardApp } from '../src/dashboard/createDashboardApp';
 import { LogTailer } from '../src/dashboard/services';
 
-const JWT_SECRET = 'test-only-jwt-value';
+const JWT_SECRET = 'test-only-jwt-value-of-32-or-more-chars';
 const leg = (status?: string) => ({ id: 'leg', type: 'TRADE', quantity: 1, entryPrice: 100, status });
 
 describe('DELETE /api/bots/:botId', () => {

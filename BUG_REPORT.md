@@ -61,7 +61,7 @@ Multiple logic issues affect live trading safety, multi-asset limits, and paper-
 
 ---
 
-## 5) Command injection in systemctl service - OPEN
+## 5) Command injection in systemctl service - FIXED
 
 **Severity:** High
 **Location:** `src/dashboard/services/systemctl.ts:20,50,59,68,77,87,135`
@@ -79,6 +79,8 @@ await execAsync(`sudo systemctl start ${serviceName}`);
 - Whitelist valid service names with regex: `/^[a-zA-Z0-9_@-]+$/`
 - Or use spawn with array args: `spawn('systemctl', ['show', serviceName, ...])`
 
+**Resolved (2026-12-25):** commands run through `execFile` without a shell, and service names are checked first.
+
 ---
 
 ## 6) Path traversal in CSV directory deletion - FIXED
@@ -91,7 +93,7 @@ await execAsync(`sudo systemctl start ${serviceName}`);
 
 ---
 
-## 7) Division by zero in quote validation - OPEN
+## 7) Division by zero in quote validation - FIXED
 
 **Severity:** Medium
 **Location:** `src/solana/jupiter.ts:261-271`
@@ -111,9 +113,11 @@ const degradationPct = ((originalOut - freshOut) / originalOut) * 100;
 if (originalOut === 0) return false;
 ```
 
+**Resolved (2026-12-25):** a quote that returns nothing is refused, both here and when first accepted.
+
 ---
 
-## 8) Missing bounds checking on query parameters - OPEN
+## 8) Missing bounds checking on query parameters - FIXED
 
 **Severity:** Medium
 **Location:** `src/dashboard/createDashboardApp.ts:510-511,615,792-793,834`
@@ -132,9 +136,11 @@ const lines = parseInt(req.query.lines as string) || 100;
 const limit = Math.max(1, Math.min(parseInt(req.query.limit as string) || 50, 1000));
 ```
 
+**Resolved (2026-12-25):** page sizes are clamped to 1-1000 and offsets to zero or more. A malformed WebSocket `subscribe` message, which could stop the dashboard, is ignored.
+
 ---
 
-## 9) Insufficient wallet secret key validation - OPEN
+## 9) Insufficient wallet secret key validation - FIXED
 
 **Severity:** Medium
 **Location:** `src/solana/wallet.ts:23-36`
@@ -155,9 +161,11 @@ if (secretKeyBytes.length !== 64) {
 }
 ```
 
+**Resolved (2026-12-25):** no change needed. `Keypair.fromSecretKey` already rejects anything but 64 bytes; a test now covers it.
+
 ---
 
-## 10) Floating point precision in financial calculations - OPEN
+## 10) Floating point precision in financial calculations - FIXED
 
 **Severity:** Medium
 **Location:** `src/execution/LiveBroker.ts:175-176,310-312`, `src/execution/PaperBroker.ts:71`
@@ -175,9 +183,11 @@ const pnl = (avgExitPrice - leg.entryPrice) * leg.quantity;
 - Use `decimal.js` or `big.js` for all financial calculations
 - Or convert to integer math (satoshis/lamports) throughout
 
+**Resolved (2026-12-25):** live quantities and proceeds come from whole on-chain units, and `toRawAmount` converts back exactly. Paper figures stay floating point, accurate to well under a micro-dollar.
+
 ---
 
-## 11) Race condition in StateManager file writes - OPEN
+## 11) Race condition in StateManager file writes - FIXED
 
 **Severity:** Medium
 **Location:** `src/core/StateManager.ts:66-73`
@@ -196,9 +206,11 @@ fs.renameSync(tempPath, this.filePath);
 - Add file locking with `proper-lockfile` package
 - Or use async versions with exclusive file open flags
 
+**Resolved (2026-12-25):** saves take a file lock, use a unique temporary file and merge fields other instances changed. If both changed the same field, the later save wins.
+
 ---
 
-## 12) Missing CSRF protection on dashboard endpoints - OPEN
+## 12) Missing CSRF protection on dashboard endpoints - FIXED
 
 **Severity:** Low
 **Location:** `src/dashboard/createDashboardApp.ts:225-245`
@@ -208,9 +220,11 @@ fs.renameSync(tempPath, this.filePath);
 
 - Add `csurf` middleware for CSRF protection
 
+**Resolved (2026-12-25):** no token needed. Write routes accept only a Bearer header, never a cookie, so another site cannot act for a signed-in user; tests cover this.
+
 ---
 
-## 13) No Content Security Policy headers - OPEN
+## 13) No Content Security Policy headers - FIXED
 
 **Severity:** Low
 **Location:** `src/dashboard/createDashboardApp.ts:94-98`
@@ -223,9 +237,11 @@ import helmet from 'helmet';
 app.use(helmet());
 ```
 
+**Resolved (2026-12-25):** the API sends a deny-all content policy with `nosniff` and frame denial. The btc-trader UI server sends its own policy.
+
 ---
 
-## 14) Weak JWT secret validation - OPEN
+## 14) Weak JWT secret validation - FIXED
 
 **Severity:** Low
 **Location:** `src/dashboard/createDashboardApp.ts:73-74`
@@ -246,6 +262,8 @@ if (!config.jwtSecret || config.jwtSecret.length < 32) {
   throw new Error('JWT_SECRET must be at least 32 characters');
 }
 ```
+
+**Resolved (2026-12-25):** the dashboard refuses to start with a secret under 32 characters.
 
 ---
 
@@ -268,4 +286,4 @@ A new bot created with the same ID will pick up the retained state and trade his
 - Suggested fixes are minimal and preserve the current architecture.
 - No tests currently cover these scenarios; adding targeted unit tests would prevent regressions.
 - Issues #5-14 discovered during security code review sweep (2026-01-24).
-- Priority: Fix #5 (command injection) immediately, then #6-10 before next production deploy.
+- All of #5-14 are resolved as of 2026-12-25. Live-trading fixes made the same day (SOL balances, fills, sale minimum, price impact) are recorded in btc-trader's `BUG_REPORT.md` as BUG-045 to BUG-059.

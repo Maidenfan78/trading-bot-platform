@@ -11,6 +11,8 @@ export {
   type JWTPayload,
 } from './auth';
 
+export { boundedInt, securityHeaders } from './requests';
+
 export {
   createErrorHandler,
   notFoundHandler,

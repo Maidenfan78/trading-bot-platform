@@ -325,6 +325,8 @@ export class JournalEmitter {
       pnlUsdc: number;
       pnlPercent: number;
       holdingPeriodMs: number;
+      /** Native network fee of a live sale; paid in SOL, so not included in pnlUsdc. */
+      networkFeeLamports?: number;
     },
     positionId?: string
   ): JournalEvent {

@@ -1,5 +1,5 @@
 import { PublicKey } from '@solana/web3.js';
-import { getTokenBalance, canClosePosition } from '../src/solana/balances';
+import { getTokenBalance, canClosePosition, canTradeAsset } from '../src/solana/balances';
 
 jest.mock('@solana/spl-token', () => {
   return {
@@ -100,5 +100,69 @@ describe('canClosePosition sell reserve (BUG-032)', () => {
     const res = await canClosePosition({} as any, wallet, JUP, 1, config);
     expect(res.canClose).toBe(false);
     expect(res.reason).toContain(`Insufficient ${JUP}`);
+  });
+});
+
+describe('SOL is sold from the native balance (BUG-045)', () => {
+  const SOL = 'So11111111111111111111111111111111111111112';
+  const wallet = new PublicKey('11111111111111111111111111111111');
+  const config = { minBtcBalance: 0.001, minUsdcReserve: 50, minNativeSolReserve: 0.05 };
+  const missing = () => Object.assign(new Error(''), { name: 'TokenAccountNotFoundError' });
+
+  function holding(native: number, wrapped: number) {
+    splToken.getAssociatedTokenAddress.mockResolvedValue(wallet);
+    if (wrapped > 0) splToken.getAccount.mockResolvedValue({ amount: BigInt(Math.round(wrapped * 1000)) });
+    else splToken.getAccount.mockRejectedValue(missing());
+    return { getBalance: jest.fn().mockResolvedValue(Math.round(native * 1e9)) } as any;
+  }
+  const close = (connection: any, quantity: number, extra = {}) =>
+    canClosePosition(connection, wallet, SOL, quantity, { ...config, ...extra }, undefined, 'SOL');
+
+  beforeEach(() => jest.clearAllMocks());
+
+  it('sells native SOL when no wrapped account exists', async () => {
+    expect(await close(holding(1.05, 0), 1)).toEqual({ canClose: true });
+  });
+
+  it('never dips into the fee reserve, which also has a safe default', async () => {
+    const result = await close(holding(1.0499, 0), 1);
+    expect(result.canClose).toBe(false);
+    expect(result.reason).toContain('keeping 0.05 SOL minimum');
+    expect((await close(holding(1.0499, 0), 1, { minNativeSolReserve: undefined })).canClose).toBe(false);
+  });
+
+  it('does not count wrapped SOL, and says why', async () => {
+    for (const native of [0.05, 0.6]) {
+      const result = await close(holding(native, 3), 1);
+      expect(result.canClose).toBe(false);
+      expect(result.reason).toContain('3.00000000 more is wrapped');
+    }
+    expect((await close(holding(1.05, 3), 1)).canClose).toBe(true);
+  });
+});
+
+describe('an asset the wallet has never held (BUG-058)', () => {
+  const wallet = new PublicKey('11111111111111111111111111111111');
+  const usdc = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+  const jup = 'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN';
+
+  it('has a zero balance and can still be bought for the first time', async () => {
+    splToken.getAssociatedTokenAddress.mockImplementation(async (mint: PublicKey) => mint);
+    splToken.getMint.mockResolvedValue({ decimals: 6 });
+    // The real library error: a name and an empty message.
+    const real = new (jest.requireActual('@solana/spl-token').TokenAccountNotFoundError)();
+    splToken.getAccount.mockImplementation(async (_c: unknown, account: PublicKey) => {
+      if (account.toBase58() === usdc) return { amount: BigInt(1_000_000_000) };
+      throw real;
+    });
+    expect(await canTradeAsset({} as any, wallet, usdc, jup, 100, { minBtcBalance: 0, minUsdcReserve: 50 }))
+      .toEqual({ canTrade: true, usdc: 1000, asset: 0 });
+  });
+
+  it('refuses to guess decimals when the mint cannot be read', async () => {
+    splToken.getAccount.mockResolvedValue({ amount: BigInt(5) });
+    splToken.getMint.mockRejectedValue(new Error('RPC down'));
+    await expect(getTokenBalance({} as any, wallet, new PublicKey('cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij')))
+      .rejects.toThrow('Could not read decimals');
   });
 });

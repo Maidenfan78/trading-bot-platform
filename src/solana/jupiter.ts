@@ -3,6 +3,7 @@ import { createJupiterApiClient } from '@jup-ag/api';
 import type { PublicKey} from '@solana/web3.js';
 import { Connection, VersionedTransaction } from '@solana/web3.js';
 import type { QuoteResponse, Logger } from '../types';
+import { toRawAmount } from './amounts';
 
 /**
  * Jupiter DEX Integration
@@ -56,16 +57,15 @@ export class JupiterClient {
   ): Promise<{ quote: QuoteResponse; mint: string; decimals: number } | null> {
     this.logger?.info(`Requesting quote: ${usdcAmount} USDC → ${mint}`);
 
-    const usdcLamports = Math.floor(usdcAmount * 1_000_000);
-
     try {
+      const usdcLamports = toRawAmount(usdcAmount, 6);
       const quote = await this.getQuote(this.config.usdcMint, mint, usdcLamports);
 
       if (quote && this.isQuoteAcceptable(quote)) {
         this.logger?.info('Quote accepted', {
           mint,
           decimals,
-          priceImpact: quote.priceImpactPct.toFixed(4) + '%',
+          priceImpact: (quote.priceImpactPct * 100).toFixed(4) + '%',
           outAmount: quote.outAmount,
         });
         return { quote, mint, decimals };
@@ -92,15 +92,14 @@ export class JupiterClient {
   ): Promise<QuoteResponse | null> {
     this.logger?.info(`Requesting quote: ${amount} ${mint} → USDC`);
 
-    const lamports = Math.floor(amount * Math.pow(10, decimals));
-
     try {
+      const lamports = toRawAmount(amount, decimals);
       const quote = await this.getQuote(mint, this.config.usdcMint, lamports);
 
       if (quote && this.isQuoteAcceptable(quote)) {
         this.logger?.info('Token → USDC quote accepted', {
           mint,
-          priceImpact: quote.priceImpactPct.toFixed(4) + '%',
+          priceImpact: (quote.priceImpactPct * 100).toFixed(4) + '%',
           outAmount: quote.outAmount,
         });
         return quote;
@@ -124,7 +123,13 @@ export class JupiterClient {
     this.logger?.info(`Requesting quote: ${usdcAmount} USDC → BTC`);
 
     // Convert USDC amount to lamports (6 decimals)
-    const usdcLamports = Math.floor(usdcAmount * 1_000_000);
+    let usdcLamports: number;
+    try {
+      usdcLamports = toRawAmount(usdcAmount, 6);
+    } catch (error: any) {
+      this.logger?.error('Quote refused:', error.message);
+      return null;
+    }
 
     if (this.config.cbBtcMint) {
       // Try cbBTC first (preferred)
@@ -138,7 +143,7 @@ export class JupiterClient {
 
         if (cbBtcQuote && this.isQuoteAcceptable(cbBtcQuote)) {
           this.logger?.info('V cbBTC quote accepted', {
-            priceImpact: cbBtcQuote.priceImpactPct.toFixed(4) + '%',
+            priceImpact: (cbBtcQuote.priceImpactPct * 100).toFixed(4) + '%',
             outAmount: cbBtcQuote.outAmount,
           });
           return { quote: cbBtcQuote, btcMint: this.config.cbBtcMint };
@@ -161,7 +166,7 @@ export class JupiterClient {
 
       if (wbtcQuote && this.isQuoteAcceptable(wbtcQuote)) {
         this.logger?.info('✓ WBTC quote accepted', {
-          priceImpact: wbtcQuote.priceImpactPct.toFixed(4) + '%',
+          priceImpact: (wbtcQuote.priceImpactPct * 100).toFixed(4) + '%',
           outAmount: wbtcQuote.outAmount,
         });
         return { quote: wbtcQuote, btcMint: this.config.wbtcMint };
@@ -186,15 +191,14 @@ export class JupiterClient {
   ): Promise<QuoteResponse | null> {
     this.logger?.info(`Requesting quote: ${btcAmount} BTC → USDC`);
 
-    // BTC has 8 decimals
-    const btcLamports = Math.floor(btcAmount * 100_000_000);
-
     try {
+      // BTC has 8 decimals
+      const btcLamports = toRawAmount(btcAmount, 8);
       const quote = await this.getQuote(btcMint, this.config.usdcMint, btcLamports);
 
       if (quote && this.isQuoteAcceptable(quote)) {
         this.logger?.info('✓ BTC → USDC quote accepted', {
-          priceImpact: quote.priceImpactPct.toFixed(4) + '%',
+          priceImpact: (quote.priceImpactPct * 100).toFixed(4) + '%',
           outAmount: quote.outAmount,
         });
         return quote;
@@ -238,7 +242,8 @@ export class JupiterClient {
         outputMint,
         inAmount: jupQuote.inAmount,
         outAmount: jupQuote.outAmount,
-        priceImpactPct: jupQuote.priceImpactPct ? parseFloat(jupQuote.priceImpactPct) : 0,
+        // A missing figure becomes NaN, which isQuoteAcceptable refuses.
+        priceImpactPct: parseFloat(jupQuote.priceImpactPct),
         route: jupQuote,
       };
 
@@ -259,8 +264,18 @@ export class JupiterClient {
    */
   private isQuoteAcceptable(quote: QuoteResponse): boolean {
     const maxImpactBps = this.config.maxPriceImpactBps;
-    const impactBps = quote.priceImpactPct * 100; // Convert to BPS
+    // Despite its name `priceImpactPct` is a fraction: Jupiter returns 0.5365 for a 53.65% impact.
+    // Reading it as a percentage made this limit a hundred times too loose (BUG-059).
+    const impactBps = quote.priceImpactPct * 10_000;
 
+    if (!Number.isFinite(impactBps)) {
+      this.logger?.warn('Quote rejected: price impact unknown');
+      return false;
+    }
+    if (!(Number(quote.outAmount) > 0)) {
+      this.logger?.warn('Quote rejected: it returns nothing');
+      return false;
+    }
     if (impactBps > maxImpactBps) {
       this.logger?.warn(`Quote rejected: price impact ${impactBps.toFixed(2)} BPS > max ${maxImpactBps} BPS`);
       return false;
@@ -341,8 +356,12 @@ export class JupiterClient {
       }
 
       // Calculate degradation
-      const originalOut = parseInt(originalQuote.outAmount);
-      const freshOut = parseInt(freshQuote.outAmount);
+      const originalOut = Number(originalQuote.outAmount);
+      const freshOut = Number(freshQuote.outAmount);
+      if (!(originalOut > 0) || !(freshOut > 0)) {
+        this.logger?.warn('Quote validation failed: a quote returns nothing');
+        return false;
+      }
       const degradationPct = ((originalOut - freshOut) / originalOut) * 100;
 
       if (degradationPct > maxDegradationPct) {

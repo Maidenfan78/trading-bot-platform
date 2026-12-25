@@ -50,7 +50,12 @@ import {
   createErrorHandler,
   notFoundHandler,
   asyncHandler,
+  boundedInt,
+  securityHeaders,
 } from './middleware';
+
+const MIN_JWT_SECRET_LENGTH = 32;
+const MAX_PAGE = 1000;
 
 export interface DashboardApp {
   app: Application;
@@ -71,8 +76,10 @@ export interface DashboardApp {
  */
 export function createDashboardApp(config: DashboardConfig): DashboardApp {
   // Validate config
-  if (!config.jwtSecret || config.jwtSecret.includes('your-secret')) {
-    throw new Error('SECURITY: Please provide a proper JWT_SECRET!');
+  if (!config.jwtSecret || config.jwtSecret.includes('your-secret') ||
+      config.jwtSecret.length < MIN_JWT_SECRET_LENGTH) {
+    throw new Error(`SECURITY: JWT_SECRET must be a random value of at least ${MIN_JWT_SECRET_LENGTH} characters ` +
+      '(for example: openssl rand -hex 32)');
   }
   if (!config.adminPasswordHash) {
     throw new Error('Configuration: adminPasswordHash is required');
@@ -91,7 +98,9 @@ export function createDashboardApp(config: DashboardConfig): DashboardApp {
     },
   });
 
-  // Middleware
+  // Middleware. Authenticated routes accept only a Bearer header, never a cookie, so another site
+  // cannot make a signed-in browser act on its behalf and no CSRF token is needed.
+  app.use(securityHeaders);
   app.use(cors({
     origin: config.corsOrigins,
     credentials: true,
@@ -138,8 +147,8 @@ export function createDashboardApp(config: DashboardConfig): DashboardApp {
     return bots.find(b => b.id === normalizedId);
   }
 
-  function isValidBotId(botId: string): boolean {
-    return Boolean(getBotConfig(botId));
+  function isValidBotId(botId: unknown): botId is string {
+    return typeof botId === 'string' && Boolean(getBotConfig(botId));
   }
 
   // Create CSV reader with bot config lookup
@@ -181,10 +190,12 @@ export function createDashboardApp(config: DashboardConfig): DashboardApp {
   io.on('connection', (socket) => {
     console.log(`WebSocket client connected: ${socket.id}`);
 
-    socket.on('subscribe', (data: { bots: string[] }) => {
+    socket.on('subscribe', (data?: { bots?: unknown }) => {
+      // Any client can send this; an exception here would take the whole dashboard down.
+      if (!Array.isArray(data?.bots)) return;
       console.log(`Client ${socket.id} subscribed to:`, data.bots);
       // Send initial state
-      for (const bot of data.bots) {
+      for (const bot of data.bots.filter(isValidBotId)) {
         const state = stateWatcher.getCurrentState(bot);
         if (state) {
           socket.emit('state_update', {
@@ -527,8 +538,8 @@ export function createDashboardApp(config: DashboardConfig): DashboardApp {
   // ========== Trades Route ==========
   app.get('/api/trades/:bot', asyncHandler(async (req, res) => {
     const bot = req.params.bot as string;
-    const limit = parseInt(req.query.limit as string) || 50;
-    const offset = parseInt(req.query.offset as string) || 0;
+    const limit = boundedInt(req.query.limit, 50, 1, MAX_PAGE);
+    const offset = boundedInt(req.query.offset, 0, 0, Number.MAX_SAFE_INTEGER);
 
     const botConfig = getBotConfig(bot);
     if (!botConfig) {
@@ -805,12 +816,12 @@ export function createDashboardApp(config: DashboardConfig): DashboardApp {
       asset: asset as string | undefined,
       types: types ? (types as string).split(',') as JournalEventType[] : undefined,
       category: category as JournalEventCategory | undefined,
-      startTime: startTime ? parseInt(startTime as string) : undefined,
-      endTime: endTime ? parseInt(endTime as string) : undefined,
+      startTime: startTime ? boundedInt(startTime, 0, 0, Number.MAX_SAFE_INTEGER) : undefined,
+      endTime: endTime ? boundedInt(endTime, Number.MAX_SAFE_INTEGER, 0, Number.MAX_SAFE_INTEGER) : undefined,
       cycleId: cycleId as string | undefined,
       positionId: positionId as string | undefined,
-      limit: parseInt(limit as string) || 50,
-      offset: parseInt(offset as string) || 0,
+      limit: boundedInt(limit, 50, 1, MAX_PAGE),
+      offset: boundedInt(offset, 0, 0, Number.MAX_SAFE_INTEGER),
     });
 
     res.json({
@@ -851,7 +862,7 @@ export function createDashboardApp(config: DashboardConfig): DashboardApp {
 
   // Get recent events (for real-time dashboard)
   timelineRouter.get('/recent', asyncHandler(async (req: Request, res: Response) => {
-    const limit = parseInt(req.query.limit as string) || 20;
+    const limit = boundedInt(req.query.limit, 20, 1, MAX_PAGE);
     const events = eventStore.recent(limit);
     res.json({ success: true, events, total: events.length });
   }));

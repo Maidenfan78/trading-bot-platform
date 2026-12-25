@@ -2,6 +2,7 @@ import type { Connection} from '@solana/web3.js';
 import { PublicKey } from '@solana/web3.js';
 import { getAccount, getAssociatedTokenAddress, getMint, TOKEN_PROGRAM_ID } from '@solana/spl-token';
 import type { BalanceInfo, Logger } from '../types';
+import { WSOL_MINT } from './mints';
 
 /**
  * Token Balance Management
@@ -29,7 +30,12 @@ export interface BalanceConfig {
    */
   minAssetBalance?: Record<string, number>;
   minUsdcReserve: number; // Minimum USDC reserve (dry powder)
+  /** Native SOL never offered for sale, because it pays every later network fee (BUG-045). */
+  minNativeSolReserve?: number;
 }
+
+export const DEFAULT_NATIVE_SOL_RESERVE = 0.05;
+const LAMPORTS_PER_SOL = 1_000_000_000;
 
 const mintDecimalsCache = new Map<string, number>();
 
@@ -49,13 +55,9 @@ async function getMintDecimals(
     mintDecimalsCache.set(mintStr, mintInfo.decimals);
     return mintInfo.decimals;
   } catch (error: any) {
-    logger?.warn('Failed to fetch mint decimals, falling back to defaults', {
-      mint: mintStr,
-      error: error.message,
-    });
-    const fallbackDecimals = isBtcToken(mintStr) ? 8 : 6;
-    mintDecimalsCache.set(mintStr, fallbackDecimals);
-    return fallbackDecimals;
+    // A guess here mis-scales the balance by orders of magnitude and used to be cached for good.
+    logger?.warn('Failed to fetch mint decimals', { mint: mintStr, error: error.message });
+    throw new Error(`Could not read decimals for mint ${mintStr}: ${error.message}`);
   }
 }
 
@@ -93,7 +95,8 @@ export async function getTokenBalance(
     return balance;
   } catch (error: any) {
     // Token account doesn't exist yet (zero balance)
-    if (error.message?.includes('could not find account')) {
+    // spl-token reports this through the error's name; its message is empty (BUG-058).
+    if (error.name === 'TokenAccountNotFoundError' || error.message?.includes('could not find account')) {
       return 0;
     }
 
@@ -104,6 +107,25 @@ export async function getTokenBalance(
 
     throw error;
   }
+}
+
+/**
+ * The balance a swap can actually spend.
+ *
+ * SOL is spent and received native: swaps are built with `wrapAndUnwrapSol`, which
+ * wraps native lamports itself. A wrapped balance is therefore not spendable by a
+ * sale, and counting it would approve a swap that must fail (BUG-045).
+ */
+export async function getSpendableBalance(
+  connection: Connection,
+  walletPublicKey: PublicKey,
+  mint: string,
+  logger?: Logger
+): Promise<number> {
+  if (mint === WSOL_MINT) {
+    return (await connection.getBalance(walletPublicKey, 'confirmed')) / LAMPORTS_PER_SOL;
+  }
+  return getTokenBalance(connection, walletPublicKey, new PublicKey(mint), logger);
 }
 
 /**
@@ -169,7 +191,7 @@ export async function canTradeAsset(
   try {
     const [usdc, asset] = await Promise.all([
       getTokenBalance(connection, walletPublicKey, new PublicKey(usdcMint), logger),
-      getTokenBalance(connection, walletPublicKey, new PublicKey(assetMint), logger),
+      getSpendableBalance(connection, walletPublicKey, assetMint, logger),
     ]);
 
     const totalRequired = tradeSizeUsdc * 2; // hold + trade leg
@@ -263,6 +285,9 @@ function resolveSellReserve(
   asset?: string
 ): number {
   const perAsset = asset ? config.minAssetBalance?.[asset] : undefined;
+  if (mint === WSOL_MINT) {
+    return Math.max(perAsset ?? 0, config.minNativeSolReserve ?? DEFAULT_NATIVE_SOL_RESERVE);
+  }
   if (perAsset !== undefined) return perAsset;
   return isBtcToken(mint) ? config.minBtcBalance : 0;
 }
@@ -284,12 +309,7 @@ export async function canClosePosition(
   asset?: string
 ): Promise<{ canClose: boolean; reason?: string }> {
   try {
-    const balance = await getTokenBalance(
-      connection,
-      walletPublicKey,
-      new PublicKey(mint),
-      logger
-    );
+    const balance = await getSpendableBalance(connection, walletPublicKey, mint, logger);
 
     // Keep back this asset's own floor, not a BTC-shaped one.
     const reserve = resolveSellReserve(mint, config, asset);
@@ -297,10 +317,14 @@ export async function canClosePosition(
     const label = asset || mint;
 
     if (availableToSell < requiredAmount) {
+      const wrapped = mint === WSOL_MINT
+        ? await getTokenBalance(connection, walletPublicKey, new PublicKey(mint), logger)
+        : 0;
+      const unwrapHint = wrapped > 0 ? `; ${wrapped.toFixed(8)} more is wrapped and must be unwrapped first` : '';
       const keeping = reserve > 0 ? ` (keeping ${reserve} ${label} minimum)` : '';
       return {
         canClose: false,
-        reason: `Insufficient ${label}. Need ${requiredAmount.toFixed(8)}, have ${availableToSell.toFixed(8)} available${keeping}`,
+        reason: `Insufficient ${label}. Need ${requiredAmount.toFixed(8)}, have ${availableToSell.toFixed(8)} available${keeping}${unwrapHint}`,
       };
     }
 
